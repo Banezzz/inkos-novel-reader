@@ -3,11 +3,17 @@
   "name": "inkos-novel-reader",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-24",
+  "preview_urls": false,
   "observability": {
     "enabled": true,
     "traces": {
       "enabled": true
     }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
   },
   "d1_databases": [
     {

@@ -1,5 +1,8 @@
 node_modules/
 .wrangler/
+.cloudflare/
+.sync-state.json
+.sync-state.json*
 .dev.vars
 .env
 .env.*
