@@ -1,0 +1,9 @@
+# 仅供本机 wrangler dev。线上密钥已在 Cloudflare Workers secrets 中。
+# 向用户索取后填写，不要把填好的文件提交或发到聊天里。
+# 日常把新章推到已上线的阅读器，不需要本文件，只需环境变量 INKOS_SYNC_TOKEN。
+
+READER_PASSWORD=
+SESSION_SECRET=
+SYNC_TOKEN=
+SITE_NAME=墨韵书阁
+# GROKBOT_AGENT_ID=

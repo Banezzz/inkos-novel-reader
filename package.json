@@ -2,7 +2,7 @@
   "name": "inkos-novel-reader",
   "version": "1.0.0",
   "private": true,
-  "description": "Password-protected multi-book Chinese novel reader & InkOS real-time cloud bookshelf on Cloudflare Workers + D1 (100% Free Tier)",
+  "description": "墨韵书阁：密码保护的多书中文小说书城 + InkOS 实时连载 + Grok Bot 原生协作（Cloudflare Workers + D1）",
   "scripts": {
     "dev": "wrangler dev --ip 127.0.0.1 --port 8788",
     "deploy": "wrangler deploy",
@@ -11,7 +11,8 @@
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
     "sync": "node scripts/sync-books.mjs",
-    "sync:watch": "node scripts/sync-books.mjs --watch"
+    "sync:watch": "node scripts/sync-books.mjs --watch --book-meta",
+    "sync:meta": "node scripts/sync-books.mjs --book-meta"
   },
   "devDependencies": {
     "typescript": "^5.6.3",
