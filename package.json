@@ -10,6 +10,7 @@
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
     "sync": "node scripts/sync-books.mjs",
     "sync:watch": "node scripts/sync-books.mjs --watch --book-meta",
     "sync:meta": "node scripts/sync-books.mjs --book-meta"

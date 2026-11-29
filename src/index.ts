@@ -132,6 +132,8 @@ async function fireWebhook(
       method: "POST",
       headers,
       body: JSON.stringify(payload),
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
       const text = await res.text();
@@ -202,11 +204,45 @@ function newId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`;
 }
 
+async function readJsonObject(
+  request: Request
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; response: Response }> {
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, response: jsonResponse({ ok: false, error: "请求格式错误（需要有效的 JSON 对象）" }, 400) };
+    }
+    return { ok: true, data: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, response: jsonResponse({ ok: false, error: "请求格式错误（JSON 解析失败）" }, 400) };
+  }
+}
+
+function safeDecodeParam(raw: string): string | null {
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (!decoded || decoded.includes("\0")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname } = url;
-    const isSecure = url.protocol === "https:";
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await handleFetch(request, env, ctx);
+    } catch (err) {
+      console.error("Unhandled worker error:", err);
+      return jsonResponse({ ok: false, error: "服务器内部错误" }, 500);
+    }
+  },
+} satisfies ExportedHandler<Env>;
+
+async function handleFetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  const { pathname } = url;
+  const isSecure = url.protocol === "https:";
 
     if (pathname === "/health") {
       return jsonResponse({ ok: true, service: "inkos-novel-reader", version: "2.0-fancy" });
@@ -228,16 +264,9 @@ export default {
         );
       }
 
-      let body: { password?: unknown } = {};
-      try {
-        const raw = await request.json();
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-          return jsonResponse({ ok: false, error: "请求格式错误" }, 400);
-        }
-        body = raw as { password?: unknown };
-      } catch {
-        return jsonResponse({ ok: false, error: "请求格式错误" }, 400);
-      }
+      const parsedLogin = await readJsonObject(request);
+      if (!parsedLogin.ok) return parsedLogin.response;
+      const body = parsedLogin.data;
       const password = typeof body.password === "string" ? body.password.trim() : "";
       const expectedPassword = env.READER_PASSWORD || "";
       if (!expectedPassword) {
@@ -441,7 +470,8 @@ export default {
 
     // Single book details + chapters list + roles + writing status
     if (bookMatch && request.method === "GET") {
-      const bookId = decodeURIComponent(bookMatch[1]);
+      const bookId = safeDecodeParam(bookMatch[1]);
+      if (!bookId) return jsonResponse({ ok: false, error: "无效的书籍 ID 编码" }, 400);
       const book = await env.DB.prepare(`SELECT * FROM books WHERE id = ?1`).bind(bookId).first();
       if (!book) {
         return jsonResponse({ ok: false, error: "未找到该书籍" }, 404);
@@ -472,7 +502,8 @@ export default {
 
     // Delete a book
     if (bookMatch && request.method === "DELETE") {
-      const bookId = decodeURIComponent(bookMatch[1]);
+      const bookId = safeDecodeParam(bookMatch[1]);
+      if (!bookId) return jsonResponse({ ok: false, error: "无效的书籍 ID 编码" }, 400);
       await env.DB.batch([
         env.DB.prepare(`DELETE FROM chapters WHERE book_id = ?1`).bind(bookId),
         env.DB.prepare(`DELETE FROM roles WHERE book_id = ?1`).bind(bookId),
@@ -484,13 +515,17 @@ export default {
       return jsonResponse({ ok: true });
     }
 
-    // Get a single chapter with prev/next navigation
+    // Get a single chapter with O(log N) LIMIT 1 prev/next navigation
     const chapMatch = pathname.match(/^\/api\/books\/([^/]+)\/chapters\/(\d+)$/);
     if (chapMatch && request.method === "GET") {
-      const bookId = decodeURIComponent(chapMatch[1]);
+      const bookId = safeDecodeParam(chapMatch[1]);
+      if (!bookId) return jsonResponse({ ok: false, error: "无效的书籍 ID 编码" }, 400);
       const chapNum = parseInt(chapMatch[2], 10);
+      if (!Number.isInteger(chapNum) || chapNum < 1) {
+        return jsonResponse({ ok: false, error: "无效的章节号" }, 400);
+      }
 
-      const [book, chapter, allChapsRes] = await Promise.all([
+      const [book, chapter, prevRow, nextRow] = await Promise.all([
         env.DB.prepare(
           `SELECT id, title, author, genre, status, target_chapters, chapter_count, word_count, updated_at
            FROM books WHERE id = ?1`
@@ -501,34 +536,36 @@ export default {
           .bind(bookId, chapNum)
           .first<Record<string, unknown>>(),
         env.DB.prepare(
-          `SELECT chapter_num, volume_num, volume_title, title, word_count, updated_at
-           FROM chapters WHERE book_id = ?1 ORDER BY chapter_num ASC`
+          `SELECT MAX(chapter_num) AS num FROM chapters WHERE book_id = ?1 AND chapter_num < ?2 LIMIT 1`
         )
-          .bind(bookId)
-          .all<{ chapter_num: number }>(),
+          .bind(bookId, chapNum)
+          .first<{ num: number | null }>(),
+        env.DB.prepare(
+          `SELECT MIN(chapter_num) AS num FROM chapters WHERE book_id = ?1 AND chapter_num > ?2 LIMIT 1`
+        )
+          .bind(bookId, chapNum)
+          .first<{ num: number | null }>(),
       ]);
 
       if (!book || !chapter) {
         return jsonResponse({ ok: false, error: "未找到该章节" }, 404);
       }
 
-      const allChapters = allChapsRes.results || [];
-      const nums = allChapters.map((c) => c.chapter_num);
-      const idx = nums.indexOf(chapNum);
-      const prev_num = idx > 0 ? nums[idx - 1] : null;
-      const next_num = idx >= 0 && idx < nums.length - 1 ? nums[idx + 1] : null;
+      const prev_num = prevRow?.num ?? null;
+      const next_num = nextRow?.num ?? null;
 
       return jsonResponse({
         ok: true,
         book,
         chapter: { ...chapter, prev_num, next_num },
-        allChapters,
       });
     }
 
     // --- Sync: writing status ---
     if (pathname === "/api/sync/writing-status" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const bookId = String(body.book_id || body.bookId || "").trim();
       if (!bookId) return jsonResponse({ ok: false, error: "book_id required" }, 400);
       const now = new Date().toISOString();
@@ -565,7 +602,9 @@ export default {
 
     // Upsert book metadata, outlines, roles
     if (pathname === "/api/sync/book" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const id = String(body.id || "").trim();
       const title = String(body.title || id).trim();
       if (!id || !title) {
@@ -676,7 +715,9 @@ export default {
 
     // Upsert a chapter
     if (pathname === "/api/sync/chapter" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const bookId = String(body.book_id || "").trim();
       const chapterNum = Number(body.chapter_num || 0);
       const title = String(body.title || "").trim();
@@ -739,7 +780,9 @@ export default {
 
     // --- C: Outline / roles feedback ---
     if (pathname === "/api/feedback" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const bookId = String(body.book_id || body.bookId || "").trim();
       const note = String(body.note || "").trim();
       const targetType = String(body.target_type || body.targetType || "general").trim() || "general";
@@ -835,7 +878,9 @@ export default {
 
     // Outcome of a feedback ticket, written back by the local writer (or the bot / user).
     if (pathname === "/api/feedback/update" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const id = String(body.id || "").trim();
       const status = String(body.status || "").trim();
       const result = String(body.result || "").trim().slice(0, 2000);
@@ -885,7 +930,9 @@ export default {
 
     // Assistant replies (bot / sync token can POST)
     if (pathname === "/api/assistant/reply" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const content = String(body.content || "").trim();
       const threadId = String(body.thread_id || body.threadId || "default");
       const bookId = body.book_id != null || body.bookId != null ? String(body.book_id || body.bookId) : null;
@@ -909,7 +956,9 @@ export default {
 
     // --- D: In-site assistant chat ---
     if (pathname === "/api/assistant/message" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const content = String(body.content || "").trim();
       const threadId = String(body.thread_id || body.threadId || "default");
       const bookId = body.book_id != null || body.bookId != null ? String(body.book_id || body.bookId) : null;
@@ -1026,7 +1075,9 @@ export default {
     }
 
     if (pathname === "/api/bookmarks" && request.method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const bookId = String(body.book_id || body.bookId || "").trim();
       if (!bookId) return jsonResponse({ ok: false, error: "book_id required" }, 400);
       const now = new Date().toISOString();
@@ -1097,7 +1148,9 @@ export default {
     }
 
     if (pathname === "/api/bookmarks" && request.method === "DELETE") {
-      const body = (await request.json()) as Record<string, unknown>;
+      const parsedBody = await readJsonObject(request);
+      if (!parsedBody.ok) return parsedBody.response;
+      const body = parsedBody.data;
       const id = String(body.id || "").trim();
       if (!id) return jsonResponse({ ok: false, error: "id required" }, 400);
       await env.DB.prepare(`DELETE FROM reader_bookmarks WHERE id = ?1`).bind(id).run();
@@ -1105,5 +1158,4 @@ export default {
     }
 
     return htmlResponse(renderReaderApp(), 200);
-  },
-} satisfies ExportedHandler<Env>;
+}
