@@ -29,7 +29,7 @@ const { inspectChapter } = await import(pathToFileURL(GUARD_PATH).href);
 
 const BOOKS_ROOT = process.env.INKOS_BOOKS_DIR || path.resolve(SCRIPT_DIR, "../../longcheng-novel/books");
 const API_BASE = (process.env.INKOS_READER_URL || "https://inkos-novel-reader.zhangbane.workers.dev").replace(/\/+$/, "");
-const SYNC_TOKEN = process.env.INKOS_SYNC_TOKEN || process.env.READER_PASSWORD || "";
+const SYNC_TOKEN = process.env.INKOS_SYNC_TOKEN || "";
 const STATE_PATH = process.env.INKOS_SYNC_STATE || path.join(path.dirname(new URL(import.meta.url).pathname), "..", ".sync-state.json");
 const WATCH_MS = Math.max(60_000, Number(process.env.INKOS_SYNC_WATCH_MS || 600_000)); // default 10 min, min 1 min
 

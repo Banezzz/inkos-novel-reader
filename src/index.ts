@@ -1,12 +1,21 @@
 import { COLLAB_RULES } from "./collab-rules";
 import {
   AuthEnv,
+  assertSameOriginCsrf,
+  checkLoginRateLimit,
+  clearLoginFailures,
   clearSessionCookie,
   createSessionCookie,
+  getClientIp,
+  recordLoginFailure,
+  requireReaderSession,
+  requireSyncToken,
+  resetLoginRateLimitsForTests,
   timingSafeEqualStrings,
-  verifySessionRequest,
 } from "./auth";
 import { renderLoginPage, renderReaderApp } from "./ui";
+
+export { resetLoginRateLimitsForTests };
 
 export interface Env extends AuthEnv {
   DB: D1Database;
@@ -25,12 +34,31 @@ export interface Env extends AuthEnv {
   SITE_NAME?: string;
 }
 
+const HTML_CSP = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+  "object-src 'none'",
+  "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' https://cloudflareinsights.com",
+].join("; ");
+
+const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+
 function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": API_CSP,
       ...extraHeaders,
     },
   });
@@ -43,6 +71,9 @@ function htmlResponse(html: string, status = 200, extraHeaders: Record<string, s
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": HTML_CSP,
       ...extraHeaders,
     },
   });
@@ -183,27 +214,69 @@ export default {
 
     // Public auth routes
     if (pathname === "/api/login" && request.method === "POST") {
-      let body: { password?: string } = {};
+      const csrf = assertSameOriginCsrf(request, url);
+      if (!csrf.ok) {
+        return jsonResponse({ ok: false, error: csrf.error }, 403);
+      }
+      const clientIp = getClientIp(request);
+      const rl = await checkLoginRateLimit(env, clientIp);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { ok: false, error: "登录尝试过于频繁，请稍后再试" },
+          429,
+          { "Retry-After": String(rl.retryAfterSeconds) }
+        );
+      }
+
+      let body: { password?: unknown } = {};
       try {
-        body = (await request.json()) as { password?: string };
+        const raw = await request.json();
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          return jsonResponse({ ok: false, error: "请求格式错误" }, 400);
+        }
+        body = raw as { password?: unknown };
       } catch {
         return jsonResponse({ ok: false, error: "请求格式错误" }, 400);
       }
-      const password = String(body.password || "").trim();
+      const password = typeof body.password === "string" ? body.password.trim() : "";
       const expectedPassword = env.READER_PASSWORD || "";
       if (!expectedPassword) {
         return jsonResponse({ ok: false, error: "服务端尚未配置阅读密码" }, 500);
       }
-      const matched = await timingSafeEqualStrings(password, expectedPassword);
-      if (!matched) {
+      if (!password || password.length > 512) {
+        const fail = await recordLoginFailure(env, clientIp);
+        if (fail.blocked) {
+          return jsonResponse(
+            { ok: false, error: "登录尝试次数过多，已暂时锁定" },
+            429,
+            { "Retry-After": String(fail.retryAfterSeconds) }
+          );
+        }
         return jsonResponse({ ok: false, error: "阅读密码不正确，请核对后重试" }, 401);
       }
+      const matched = await timingSafeEqualStrings(password, expectedPassword);
+      if (!matched) {
+        const fail = await recordLoginFailure(env, clientIp);
+        if (fail.blocked) {
+          return jsonResponse(
+            { ok: false, error: "登录尝试次数过多，已暂时锁定" },
+            429,
+            { "Retry-After": String(fail.retryAfterSeconds) }
+          );
+        }
+        return jsonResponse({ ok: false, error: "阅读密码不正确，请核对后重试" }, 401);
+      }
+      await clearLoginFailures(env, clientIp);
       const secret = env.SESSION_SECRET || expectedPassword;
       const cookie = await createSessionCookie(secret, isSecure);
       return jsonResponse({ ok: true }, 200, { "Set-Cookie": cookie });
     }
 
     if (pathname === "/api/logout" && request.method === "POST") {
+      const csrf = assertSameOriginCsrf(request, url);
+      if (!csrf.ok) {
+        return jsonResponse({ ok: false, error: csrf.error }, 403);
+      }
       return jsonResponse({ ok: true }, 200, {
         "Set-Cookie": clearSessionCookie(isSecure),
       });
@@ -222,7 +295,10 @@ export default {
     ) {
       const assetRes = await env.ASSETS.fetch(request);
       if (assetRes.status === 404) {
-        return new Response("Icon not found", { status: 404 });
+        return new Response("Icon not found", {
+          status: 404,
+          headers: { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" },
+        });
       }
       const headers = new Headers(assetRes.headers);
       if (pathname === "/reader-app.css") {
@@ -232,38 +308,69 @@ export default {
         headers.set("Cache-Control", "public, max-age=604800");
       }
       headers.set("X-Content-Type-Options", "nosniff");
+      headers.set("Referrer-Policy", "no-referrer");
+      headers.set("X-Frame-Options", "DENY");
       return new Response(assetRes.body, { status: assetRes.status, headers });
     }
 
-    // Verify authentication for all other routes
-    const authed = await verifySessionRequest(request, env);
-    if (!authed) {
-      if (pathname.startsWith("/api/")) {
-        return jsonResponse({ ok: false, error: "未授权，请先输入阅读密码登录" }, 401);
+    // Sync/Admin-only routes (strict Bearer SYNC_TOKEN ONLY — reader cookies forbidden!)
+    const bookMatch = pathname.match(/^\/api\/books\/([^/]+)$/);
+    const isSyncProtectedRoute =
+      (Boolean(bookMatch) && request.method === "DELETE") ||
+      pathname.startsWith("/api/sync/") ||
+      (pathname === "/api/feedback/update" && request.method === "POST") ||
+      (pathname === "/api/assistant/reply" && request.method === "POST");
+
+    if (isSyncProtectedRoute) {
+      const syncAuth = await requireSyncToken(request, env);
+      if (!syncAuth.ok) {
+        return jsonResponse({ ok: false, error: syncAuth.error }, syncAuth.status);
       }
-      return htmlResponse(renderLoginPage(), 200);
+      const originHeader = (request.headers.get("Origin") || "").trim();
+      if (originHeader) {
+        const csrf = assertSameOriginCsrf(request, url);
+        if (!csrf.ok) return jsonResponse({ ok: false, error: csrf.error }, 403);
+      }
+    } else {
+      // Verify reader authentication for all other routes
+      const readerAuth = await requireReaderSession(request, env);
+      if (!readerAuth.ok) {
+        if (pathname.startsWith("/api/")) {
+          return jsonResponse({ ok: false, error: readerAuth.error }, readerAuth.status);
+        }
+        return htmlResponse(renderLoginPage(), 200);
+      }
+      // Enforce same-origin CSRF check on cookie-authenticated state-mutating requests
+      if (readerAuth.mode === "cookie" && request.method !== "GET" && request.method !== "HEAD") {
+        const csrf = assertSameOriginCsrf(request, url);
+        if (!csrf.ok) {
+          return jsonResponse({ ok: false, error: csrf.error }, 403);
+        }
+      }
     }
 
     // Auth-gated static app assets + portraits
     if (
       request.method === "GET" &&
-      (pathname.startsWith("/portraits/") ||
-        pathname === "/reader-app.js" ||
-        pathname === "/reader-app.css")
+      (pathname.startsWith("/portraits/") || pathname === "/reader-app.js")
     ) {
       const assetRes = await env.ASSETS.fetch(request);
       if (assetRes.status === 404) {
-        return new Response("Portrait not found", { status: 404 });
+        return new Response("Asset not found", {
+          status: 404,
+          headers: { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" },
+        });
       }
       const headers = new Headers(assetRes.headers);
-      if (pathname === "/reader-app.js" || pathname === "/reader-app.css") {
+      if (pathname === "/reader-app.js") {
         headers.set("Cache-Control", "no-store");
-        if (pathname.endsWith(".js")) headers.set("Content-Type", "application/javascript; charset=utf-8");
-        if (pathname.endsWith(".css")) headers.set("Content-Type", "text/css; charset=utf-8");
+        headers.set("Content-Type", "application/javascript; charset=utf-8");
       } else {
         headers.set("Cache-Control", "private, max-age=86400");
       }
       headers.set("X-Content-Type-Options", "nosniff");
+      headers.set("Referrer-Policy", "no-referrer");
+      headers.set("X-Frame-Options", "DENY");
       return new Response(assetRes.body, { status: assetRes.status, headers });
     }
 
@@ -333,7 +440,6 @@ export default {
     }
 
     // Single book details + chapters list + roles + writing status
-    const bookMatch = pathname.match(/^\/api\/books\/([^/]+)$/);
     if (bookMatch && request.method === "GET") {
       const bookId = decodeURIComponent(bookMatch[1]);
       const book = await env.DB.prepare(`SELECT * FROM books WHERE id = ?1`).bind(bookId).first();

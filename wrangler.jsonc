@@ -3,6 +3,7 @@
   "name": "inkos-novel-reader",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-24",
+  "preview_urls": false,
   "observability": {
     "enabled": true,
     "traces": {
